@@ -2,7 +2,20 @@ import React, { useEffect, useState, useRef } from 'react';
 import { Button, Flex, Modal, Typography } from '@strapi/design-system';
 import { useLocation } from 'react-router-dom';
 import { useFetchClient } from '@strapi/strapi/admin';
-import * as XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
+
+// Flatten exceljs cell values (rich text, formulas, hyperlinks) to plain values
+const normalizeCell = (value) => {
+  if (value === null || value === undefined) return undefined;
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value === 'object') {
+    if (Array.isArray(value.richText)) return value.richText.map((part) => part.text).join('');
+    if ('result' in value) return normalizeCell(value.result);
+    if ('text' in value) return value.text;
+    if ('error' in value) return undefined;
+  }
+  return value;
+};
 
 const ImportButton = () => {
   const { get, post } = useFetchClient();
@@ -64,37 +77,46 @@ const ImportButton = () => {
     if (!selectedFile) return;
 
     const reader = new FileReader();
-    reader.onload = (evt) => {
-      const binaryStr = evt.target.result;
-      const workbook = XLSX.read(binaryStr, { type: 'binary' });
-      const sheetName = workbook.SheetNames[0];
-      const worksheet = workbook.Sheets[sheetName];
+    reader.onload = async (evt) => {
+      try {
+        const workbook = new ExcelJS.Workbook();
+        await workbook.xlsx.load(evt.target.result);
+        const worksheet = workbook.worksheets[0];
+        if (!worksheet) {
+          setDataRows([]);
+          return;
+        }
 
-      // Read all data as an array of arrays
-      let rows = XLSX.utils.sheet_to_json(worksheet, { header: 1 });
-      if (rows.length === 0) {
-        setDataRows([]);
-        return;
-      }
-      // Take the first row as headerRow
-      const [headerRow, ...bodyRows] = rows;
-      // Filter out empty rows
-      const filteredBody = bodyRows.filter((row) => row.some((cell) => cell));
-      // Convert each row to an object using headerRow as keys
-      const mappedData = filteredBody.map((row) => {
-        const obj = {};
-        row.forEach((cellValue, colIndex) => {
-          const colName = headerRow[colIndex] || `col_${colIndex}`;
-          obj[colName] = cellValue;
+        // Read all data as an array of arrays (exceljs row.values is 1-indexed)
+        const rows = [];
+        worksheet.eachRow({ includeEmpty: false }, (row) => {
+          rows.push(row.values.slice(1).map(normalizeCell));
         });
-        return obj;
-      });
-      console.log('Mapped data:', mappedData);
-      setDataRows(mappedData);
+        if (rows.length === 0) {
+          setDataRows([]);
+          return;
+        }
+        // Take the first row as headerRow
+        const [headerRow, ...bodyRows] = rows;
+        // Filter out empty rows
+        const filteredBody = bodyRows.filter((row) => row.some((cell) => cell));
+        // Convert each row to an object using headerRow as keys
+        const mappedData = filteredBody.map((row) => {
+          const obj = {};
+          row.forEach((cellValue, colIndex) => {
+            const colName = headerRow[colIndex] || `col_${colIndex}`;
+            obj[colName] = cellValue;
+          });
+          return obj;
+        });
+        setDataRows(mappedData);
+      } catch (error) {
+        console.error('Failed to read Excel file:', error);
+        setDataRows([]);
+      }
     };
-    reader.readAsBinaryString(selectedFile);
+    reader.readAsArrayBuffer(selectedFile);
   };
-
   // Send import data in batches
   const handleImport = async () => {
     if (dataRows.length === 0) {
